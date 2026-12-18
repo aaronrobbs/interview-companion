@@ -1,5 +1,5 @@
 // Interview Companion — runs entirely in your browser. Plans, transcripts and your API key stay in localStorage.
-const LS = { settings: 'ic.settings', plans: 'ic.plans', session: 'ic.session', last: 'ic.lastSummary' };
+const LS = { settings: 'ic.settings', plans: 'ic.plans', session: 'ic.session', last: 'ic.lastSummary', armed: 'ic.armed' };
 const $ = (s, el = document) => el.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const load = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
@@ -12,7 +12,8 @@ let settings = Object.assign({ apiKey: '', textModel: 'gpt-4.1-mini', sttModel: 
 let plans = load(LS.plans, []);
 let draft = null;      // plan being reviewed
 let S = load(LS.session, null); // live session
-let view = S && !S.endedAt ? 'live' : 'home';
+let view = 'home';
+let armed = load(LS.armed, null); // { title, startAt, endAt, mode, plan, armedAt }
 const app = $('#app');
 
 // ---------- plan model ----------
@@ -86,11 +87,14 @@ async function fileToText(file) {
 }
 
 // ---------- views ----------
-function render() { app.innerHTML = ''; ({ home: renderHome, review: renderReview, live: renderLive, summary: renderSummary, settings: renderSettings })[view](); }
+function render() { app.innerHTML = ''; ({ home: renderHome, review: renderReview, live: renderLive, summary: renderSummary, settings: renderSettings, armed: renderArmed })[view](); }
+const hm = ms => new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+const armedPending = () => armed && armed.endAt > Date.now();
 
 function renderHome() {
   app.innerHTML = '<div class="wrap">' +
     '<div class="row"><div class="grow"><h1>Interview Companion</h1><div class="muted">Drop in this interview\'s plan. It gets turned into a run of show you can glance at, then start.</div></div><button id="gear" class="ghost">Settings</button></div>' +
+    (armedPending() && !armed.armedAt ? '<div class="card"><b>Up next: ' + esc(armed.title || 'Interview') + '</b> <span class="muted">' + new Date(armed.startAt).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' }) + ', ' + hm(armed.startAt) + '–' + hm(armed.endAt) + '. ' + (armed.plan ? 'Its plan is loaded.' : 'Upload its plan below and it will start on its own.') + '</span>' + (armed.plan ? ' <button id="openarmed" class="small">Review plan</button>' : '') + ' <button id="dropArmed" class="small ghost">Dismiss</button></div>' : '') +
     (settings.apiKey ? '' : '<div class="card"><b>Add your OpenAI key</b> <span class="muted">to read any plan format and to listen live. It stays in this browser only.</span> <button id="gear2" class="small">Open settings</button></div>') +
     '<div class="card"><div id="drop" class="drop"><b>Upload plan</b><br><span>Word, PDF, Markdown, text or JSON. Click or drop a file.</span><input id="file" type="file" accept=".docx,.pdf,.md,.markdown,.txt,.json,text/*" class="hidden"></div>' +
     '<label>Or paste it</label><textarea id="paste" placeholder="Paste your plan here…"></textarea><div class="row" style="margin-top:10px"><button id="ingest" class="primary">Read plan</button><span id="busy" class="muted"></span></div></div>' +
@@ -107,6 +111,8 @@ function renderHome() {
   app.querySelectorAll('[data-open]').forEach(b => b.onclick = () => { draft = structuredClone(plans[+b.dataset.open]); view = 'review'; render(); });
   app.querySelectorAll('[data-del]').forEach(b => b.onclick = () => { plans.splice(+b.dataset.del, 1); save(LS.plans, plans); render(); });
   const ls = $('#lastsum'); if (ls) ls.onclick = () => { S = load(LS.last, null); view = 'summary'; render(); };
+  const oa = $('#openarmed'); if (oa) oa.onclick = () => { draft = structuredClone(armed.plan); view = 'review'; render(); };
+  const da = $('#dropArmed'); if (da) da.onclick = () => { armed = null; localStorage.removeItem(LS.armed); render(); };
 }
 function handleFile(f) { doIngest(() => fileToText(f)); }
 async function doIngest(getText) {
@@ -126,7 +132,7 @@ function renderReview() {
       '<label>Objectives (one per line)</label><textarea class="ob" style="min-height:44px">' + esc(s.objectives.join('\n')) + '</textarea>' +
       '<label>Talking points</label><textarea class="tp" style="min-height:44px">' + esc(s.talkingPoints.join('\n')) + '</textarea>' +
       '<label>Questions (one per line; indent follow-ups with "  - ")</label><textarea class="qs">' + esc(s.questions.map(q => q.text + q.followUps.map(f => '\n  - ' + f).join('')).join('\n')) + '</textarea></div>').join('') +
-    '<div class="row" style="margin-top:14px"><button id="addsec" class="small">+ Section</button><div class="grow"></div><button id="export" class="small ghost">Export JSON</button><button id="back" class="ghost">Back</button><button id="start" class="primary">Start interview</button></div></div>';
+    '<div class="row" style="margin-top:14px"><button id="addsec" class="small">+ Section</button><div class="grow"></div><button id="export" class="small ghost">Export JSON</button><button id="back" class="ghost">Back</button>' + (armedPending() && armed.startAt > Date.now() ? '<button id="start">Start now</button><button id="arm" class="primary">Start on its own at ' + hm(armed.startAt) + '</button>' : '<button id="start" class="primary">Start interview</button>') + '</div></div>';
   const collect = () => {
     p.title = $('#ptitle').value.trim() || 'Interview'; p.totalMinutes = Math.max(5, +$('#ptotal').value || 45);
     app.querySelectorAll('.sec').forEach(el => { const s = p.sections[+el.dataset.i];
@@ -144,7 +150,8 @@ function renderReview() {
   $('#addsec').onclick = () => { collect(); draft.sections.push({ title: 'New section', minutes: 5, objectives: [], talkingPoints: [], questions: [] }); draft = normalizePlan(draft); render(); };
   $('#export').onclick = () => { collect(); download(draft.title.replace(/\W+/g, '-') + '.json', JSON.stringify(draft, null, 2)); };
   $('#back').onclick = () => { view = 'home'; render(); };
-  $('#start').onclick = () => { collect(); remember(draft); startFlow(draft); };
+  $('#start').onclick = () => { collect(); remember(draft); chooseMode(false, mode => beginSession(draft, mode, armedPending() && armed.startAt <= Date.now() + 15 * 60000 ? armed.endAt : null, false)); };
+  const ab = $('#arm'); if (ab) ab.onclick = () => { collect(); remember(draft); chooseMode(true, mode => { armed = Object.assign(armed, { plan: draft, mode, armedAt: Date.now() }); save(LS.armed, armed); view = 'armed'; render(); }); };
 }
 function remember(p) { plans = [p, ...plans.filter(x => x.id !== p.id)].slice(0, 20); save(LS.plans, plans); }
 function download(name, text) { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], { type: 'application/json' })); a.download = name; a.click(); }
@@ -165,24 +172,44 @@ function renderSettings() {
 }
 
 // ---------- live session ----------
-function startFlow(plan) {
+function chooseMode(arming, cb) {
   const m = document.createElement('div'); m.className = 'modal';
-  m.innerHTML = '<div class="box"><h2>Before you start</h2><p class="muted">If you turn on listening, audio is sent to OpenAI for transcription. Let the candidate know the conversation is being transcribed.</p>' +
-    '<button class="opt" data-m="tab"><b>Video call in a browser tab</b><span>You\'ll pick the Meet/Zoom tab and tick "Share tab audio". Your mic is added too.</span></button>' +
-    '<button class="opt" data-m="mic"><b>In person or desktop app</b><span>Listens through your mic only.</span></button>' +
+  m.innerHTML = '<div class="box"><h2>' + (arming ? 'Set it to start on its own' : 'Before you start') + '</h2><p class="muted">If you turn on listening, audio is sent to OpenAI for transcription. Let the candidate know the conversation is being transcribed.' + (arming ? ' Leave this tab open; it starts at ' + hm(armed.startAt) + '.' : '') + '</p>' +
+    '<button class="opt" data-m="mic"><b>In person or desktop app</b><span>Listens through your mic.</span></button>' +
+    '<button class="opt" data-m="tab"><b>Video call in a browser tab</b><span>' + (arming ? 'Starts on your mic; one click on "Add call audio" brings in the other side (browsers require that click).' : 'You\'ll pick the Meet/Zoom tab and tick "Share tab audio". Your mic is added too.') + '</span></button>' +
     '<button class="opt" data-m="none"><b>No listening</b><span>Timers and checklist only. Tap a dot to mark a question.</span></button>' +
     '<div class="row" style="margin-top:12px"><div class="grow"></div><button class="ghost" data-m="cancel">Cancel</button></div></div>';
   document.body.appendChild(m);
   m.querySelectorAll('[data-m]').forEach(b => b.onclick = async () => { const mode = b.dataset.m; m.remove(); if (mode === 'cancel') return;
-    if (mode !== 'none' && !settings.apiKey) { toast('Add your OpenAI key in Settings to listen. Starting without listening.', 4000); }
-    S = { plan, mode: settings.apiKey ? mode : 'none', startedAt: Date.now(), paused: false, pausedTotal: 0, pausedAt: null, cur: 0, log: [{ i: 0, at: 0 }], statuses: {}, followUps: [], transcript: [], endedAt: null, lastPending: null };
-    persist(); view = 'live'; render(); if (S.mode !== 'none') startListening(); });
+    if (mode !== 'none' && !settings.apiKey) toast('Add your OpenAI key in Settings to listen. Going without listening.', 4000);
+    const useMode = settings.apiKey ? mode : 'none';
+    if (arming && useMode !== 'none') { try { const s = await navigator.mediaDevices.getUserMedia({ audio: true }); s.getTracks().forEach(t => t.stop()); } catch { toast('Mic permission was blocked, so it will start without listening.', 5000); } }
+    cb(useMode); });
 }
+function beginSession(plan, mode, endAt, auto) {
+  const total = endAt ? Math.max(5 * 60000, endAt - Date.now()) : plan.totalMinutes * 60000;
+  S = { plan, mode, totalMs: total, startedAt: Date.now(), paused: false, pausedTotal: 0, pausedAt: null, cur: 0, log: [{ i: 0, at: 0 }], statuses: {}, followUps: [], transcript: [], endedAt: null, lastPending: null, needTab: false, armedStart: armed && armed.startAt };
+  persist(); view = 'live'; render(); if (S.mode !== 'none') startListening(auto);
+}
+let armTick = null;
+function renderArmed() {
+  if (!armed || !armed.plan) { view = 'home'; return render(); }
+  app.innerHTML = '<div class="wrap" style="text-align:center;padding-top:16vh"><div class="muted">Starts on its own at</div><div style="font-size:72px;font-weight:650">' + hm(armed.startAt) + '</div>' +
+    '<h1 style="margin-top:8px">' + esc(armed.plan.title || armed.title) + '</h1><div class="muted" id="armIn"></div>' +
+    '<div class="muted" style="margin-top:6px">' + ({ mic: 'Listening on your mic', tab: 'Listening on your mic, plus call audio when you click once', none: 'Not listening' })[armed.mode] + ' · ends ' + hm(armed.endAt) + ' · keep this tab open</div>' +
+    '<div class="row" style="justify-content:center;margin-top:24px"><button id="aReview" class="ghost">Edit plan</button><button id="aCancel" class="ghost">Cancel</button><button id="aNow" class="primary">Start now</button></div></div>';
+  $('#aReview').onclick = () => { armed.armedAt = null; save(LS.armed, armed); draft = structuredClone(armed.plan); view = 'review'; render(); };
+  $('#aCancel').onclick = () => { armed.armedAt = null; save(LS.armed, armed); view = 'home'; render(); };
+  $('#aNow').onclick = () => fireArmed(false);
+  const upd = () => { if (view !== 'armed') return; const ms = armed.startAt - Date.now(); if (ms <= 0) return fireArmed(true); const m = Math.ceil(ms / 60000); $('#armIn').textContent = 'in ' + (m >= 60 ? Math.floor(m / 60) + ' h ' + (m % 60) + ' min' : m + ' min'); };
+  upd(); clearInterval(armTick); armTick = setInterval(upd, 1000);
+}
+function fireArmed(auto) { clearInterval(armTick); const a = armed; armed = Object.assign(a, { armedAt: null, started: true }); save(LS.armed, armed); beginSession(a.plan, a.mode, a.endAt, auto); }
 const persist = () => save(LS.session, S);
 const now = () => S.paused ? S.pausedAt - S.startedAt - S.pausedTotal : Date.now() - S.startedAt - S.pausedTotal; // elapsed ms
 function spentBy(i) { const t = now(); let ms = 0; S.log.forEach((e, k) => { const end = k + 1 < S.log.length ? S.log[k + 1].at : t; if (e.i === i) ms += end - e.at; }); return ms; }
 function budgets() {
-  const P = S.plan, t = now(), totalMs = P.totalMinutes * 60000, remainingTotal = totalMs - t;
+  const P = S.plan, t = now(), totalMs = S.totalMs || P.totalMinutes * 60000, remainingTotal = totalMs - t, k = totalMs / (P.totalMinutes * 60000 || totalMs);
   const secs = P.sections; const cur = S.cur;
   const protectedAhead = secs.reduce((a, s, i) => a + (i > cur && s.protected ? s.minutes * 60000 : 0), 0);
   const flex = secs.map((s, i) => (i >= cur && !(s.protected && i !== cur)) ? s.minutes * 60000 : 0);
@@ -191,7 +218,7 @@ function budgets() {
   const avail = Math.max(0, remainingTotal + spentCur - protectedAhead);
   const scale = avail / flexSum;
   const curBudget = secs[cur].protected && cur === secs.length - 1 ? Math.max(spentCur + Math.max(0, remainingTotal), 1) : flex[cur] * scale;
-  const plannedStartCur = secs.slice(0, cur).reduce((a, s) => a + s.minutes * 60000, 0);
+  const plannedStartCur = secs.slice(0, cur).reduce((a, s) => a + s.minutes * 60000, 0) * k;
   const curStartActual = t - spentCur; // approx
   return { t, remainingTotal, curBudget, spentCur, curRemaining: curBudget - spentCur, scale, pace: curStartActual - plannedStartCur };
 }
@@ -244,9 +271,9 @@ function updateClock() {
   p.className = 'pace' + (mins > 1 ? ' behind' : mins < -1 ? ' ahead' : '');
   const prot = P.sections.filter((s, i) => i > S.cur && s.protected).reduce((a, s) => a + s.minutes, 0);
   p.textContent = (mins > 1 ? mins + ' min behind plan' : mins < -1 ? -mins + ' min ahead' : 'On pace') + (prot && mins > 1 ? ' · ' + prot + ' min held for ' + P.sections.filter((s, i) => i > S.cur && s.protected).map(s => s.title).join(', ') : '');
-  const totalMs = P.totalMinutes * 60000; $('#now').style.left = Math.min(100, b.t / totalMs * 100) + '%';
+  const totalMs = S.totalMs || P.totalMinutes * 60000; $('#now').style.left = Math.min(100, b.t / totalMs * 100) + '%';
   P.sections.forEach((s, i) => { const f = app.querySelector('[data-f="' + i + '"]'); if (f) f.style.transform = 'scaleX(' + Math.min(1, spentBy(i) / Math.max(1, s.minutes * 60000)) + ')'; });
-  const l = $('#lst'); if (l) l.innerHTML = S.mode === 'none' ? 'Not listening' : listenStatus;
+  const l = $('#lst'); if (l) { const html = (S.mode === 'none' ? 'Not listening' : listenStatus) + (S.needTab ? ' <button class="small" id="addtab">Add call audio</button>' : ''); if (l._h !== html) { l.innerHTML = html; l._h = html; const at = $('#addtab'); if (at) at.onclick = addTabAudio; } }
   if (b.curRemaining < 0 && !chimed[S.cur]) { chimed[S.cur] = 1; if (settings.chime) chime(); }
   // Without listening, move on by the clock (unless it's the last section).
   if (S.mode === 'none' && !S.paused && b.curRemaining < -30000 && S.cur < P.sections.length - 1) setSection(S.cur + 1, 'Moved on to ' + P.sections[S.cur + 1].title);
@@ -256,24 +283,28 @@ function updateClock() {
 function chime() { try { const a = new AudioContext(), o = a.createOscillator(), g = a.createGain(); o.frequency.value = 660; g.gain.setValueAtTime(0.0001, a.currentTime); g.gain.exponentialRampToValueAtTime(0.08, a.currentTime + 0.05); g.gain.exponentialRampToValueAtTime(0.0001, a.currentTime + 0.9); o.connect(g).connect(a.destination); o.start(); o.stop(a.currentTime + 1); } catch {} }
 
 // ---------- listening ----------
-let listenStatus = '', streams = [], mixCtx = null, recStream = null, recTimer = null, recorder = null, analyzing = false, sinceAnalysis = 0, lastAnalysisSection = null, lastAnalysisAt = 0;
-async function startListening() {
+let micStream = null, listenStatus = '', streams = [], mixCtx = null, recStream = null, recTimer = null, recorder = null, analyzing = false, sinceAnalysis = 0, lastAnalysisSection = null, lastAnalysisAt = 0;
+async function startListening(auto) {
   try {
-    mixCtx = new AudioContext(); const dest = mixCtx.createMediaStreamDestination();
-    const mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } }); streams.push(mic); mixCtx.createMediaStreamSource(mic).connect(dest);
-    if (S.mode === 'tab') {
-      const tab = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true, preferCurrentTab: false, selfBrowserSurface: 'exclude' });
-      streams.push(tab);
-      if (tab.getAudioTracks().length) mixCtx.createMediaStreamSource(new MediaStream(tab.getAudioTracks())).connect(dest);
-      else toast('No tab audio shared, so only your mic is heard. Re-share and tick "Share tab audio" to fix.', 6000);
-    }
-    recStream = dest.stream; listenStatus = '<span class="on">● Listening</span>'; cycleRecorder();
+    const mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } }); streams.push(mic); micStream = mic;
+    recStream = mic; listenStatus = '<span class="on">● Listening</span>'; cycleRecorder();
+    if (S.mode === 'tab') { if (auto) { S.needTab = true; persist(); } else await addTabAudio(); }
   } catch (e) { listenStatus = '<span class="err">Listening off: ' + esc(e.message) + '</span>'; }
+}
+async function addTabAudio() {
+  try {
+    const tab = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true, selfBrowserSurface: 'exclude' });
+    if (!tab.getAudioTracks().length) { tab.getTracks().forEach(t => t.stop()); toast('No tab audio came through. Try again and tick "Share tab audio".', 6000); return; }
+    streams.push(tab); mixCtx = new AudioContext(); await mixCtx.resume(); const dest = mixCtx.createMediaStreamDestination();
+    if (micStream) mixCtx.createMediaStreamSource(micStream).connect(dest);
+    mixCtx.createMediaStreamSource(new MediaStream(tab.getAudioTracks())).connect(dest);
+    recStream = dest.stream; S.needTab = false; persist(); toast('Call audio added');
+  } catch (e) { toast('Call audio not added: ' + e.message, 5000); }
 }
 function cycleRecorder() {
   if (!recStream || S.endedAt) return;
   const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus') ? 'audio/webm;codecs=opus' : 'audio/webm';
-  const r = new MediaRecorder(recStream, { mimeType: mime }); const parts = []; const startedAt = now();
+  const r = new MediaRecorder(new MediaStream(recStream.getAudioTracks()), { mimeType: mime }); const parts = []; const startedAt = now();
   r.ondataavailable = e => e.data.size && parts.push(e.data);
   r.onstop = () => { const blob = new Blob(parts, { type: 'audio/webm' }); if (!S.paused && blob.size > 2000) transcribe(blob, startedAt); };
   r.start(); recorder = r;
@@ -316,7 +347,7 @@ function stopListening() { clearTimeout(recTimer); try { recorder && recorder.st
 
 async function endInterview() {
   if (!confirm('End the interview?')) return;
-  S.endedAt = now(); S.endedWall = Date.now(); stopListening(); clearInterval(tick); tick = null;
+  S.endedAt = now(); S.endedWall = Date.now(); stopListening(); if (armed && armed.started) { armed = null; localStorage.removeItem(LS.armed); } clearInterval(tick); tick = null;
   if (S.mode !== 'none' && S.transcript.length) { try { listenStatus = 'Final check…'; await analyze(); } catch {} }
   persist(); save(LS.last, S); localStorage.removeItem(LS.session); view = 'summary'; render();
 }
@@ -345,6 +376,18 @@ function renderSummary() {
 }
 
 document.addEventListener('keydown', e => { if (view !== 'live' || /INPUT|TEXTAREA/.test(document.activeElement.tagName)) return; if (e.key === 'ArrowRight') setSection(S.cur + 1); if (e.key === 'ArrowLeft') setSection(S.cur - 1); });
-if (view === 'live' && S && S.mode !== 'none') { S.mode = 'none'; toast('Page reloaded, so listening stopped. Timers kept going.', 5000); persist(); }
+function readArmLink() {
+  const m = location.hash.match(/arm=([^&]+)/); if (!m) return null;
+  try { const b = m[1].replace(/-/g, '+').replace(/_/g, '/'); const bin = atob(b + '==='.slice((b.length + 3) % 4)); const j = JSON.parse(new TextDecoder().decode(Uint8Array.from(bin, c => c.charCodeAt(0)))); history.replaceState(null, '', location.pathname); return j; } catch { return null; }
+}
+const incoming = readArmLink();
+if (incoming && incoming.startAt && incoming.endAt) {
+  const same = armed && armed.startAt === incoming.startAt;
+  armed = { title: incoming.title || 'Interview', startAt: incoming.startAt, endAt: incoming.endAt, mode: incoming.mode || (same ? armed.mode : null), plan: incoming.plan ? normalizePlan(incoming.plan) : (same ? armed.plan : null), armedAt: same ? armed.armedAt : null };
+  save(LS.armed, armed);
+}
+if (armed && armed.endAt < Date.now()) { armed = null; localStorage.removeItem(LS.armed); }
+if (S && !S.endedAt) { view = 'live'; if (S.mode !== 'none') { S.mode = 'none'; toast('Page reloaded, so listening stopped. Timers kept going.', 5000); persist(); } }
+else if (armed && armed.plan && armed.armedAt) view = 'armed';
 render();
 window.__ic = { normalizePlan, heuristicParse };
